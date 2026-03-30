@@ -1,0 +1,61 @@
+# R data files
+*.RData
+*.rds
+*.Rhistory
+
+# R project files
+.Rproj.user/
+*.Rproj
+
+# macOS
+.DS_Store
+
+# Large data files
+*.csv
+*.xlsx
+
+# LaTeX files
+*.tex
+*.aux
+*.log
+*.bbl
+*.blg
+*.synctex.gz
+
+# Binary/image files from paper
+*.eps
+*.png
+
+# PDF figures from paper
+AFTCausal*.pdf
+ATE_*.pdf
+ATT_*.pdf
+ATU_*.pdf
+C-R*.pdf
+Age_*.pdf
+BARTdiagram*.pdf
+ps_overlap*.pdf
+simulation_diagnostics.pdf
+figure*.pdf
+Reviewer_*.pdf
+cace_*.eps
+
+# Analysis scripts (paper-specific, not general method)
+FCR_analysis.R
+FASTtogether1.R
+FastTogether3.R
+functions3.R
+ps_AA_*.R
+ps_WA_*.R
+overlap1.R
+aa_d_*.R
+aa_d_*.pdf
+
+# Other paper files
+authors.tex
+biomsample.bib
+slides.tex
+model_diagnostics_documentation.*
+
+# Claude internal
+.claude/

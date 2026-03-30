@@ -1,0 +1,1165 @@
+---
+title: "PS-BCF-DAGAR: Line-by-Line Code Explanation"
+subtitle: "Matching the Notation of *Estimation of cluster-specific causal effects on spatially associated survival data using SoftBART* (AOAS v2)"
+author: ""
+date: ""
+output:
+  html_document:
+    toc: true
+    toc_depth: 4
+    toc_float: true
+    number_sections: true
+    theme: readable
+    code_folding: show
+    mathjax: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(eval = FALSE, echo = TRUE)
+```
+
+# Notation and Setup
+
+We follow the notation of the manuscript throughout. The observed data from the Florida Cancer Registry (FCR) consist of $N = \sum_{i=1}^K n_i$ subjects from $K$ clusters (counties), where subject $(i,j)$ denotes the $j$-th patient in county $i$, for $j=1,\ldots,n_i$ and $i=1,\ldots,K$.
+
+For each subject $(i,j)$ we observe:
+
+| Symbol | Meaning |
+|--------|---------|
+| $Y_{ij} = T_{ij} \wedge C_{ij}$ | Observed time: minimum of survival time $T_{ij}$ and censoring time $C_{ij}$ |
+| $\delta_{ij}$ | Censoring indicator: $\delta_{ij}=1$ if $Y_{ij}=T_{ij}$ (event observed), $\delta_{ij}=0$ if censored |
+| $Z_{ij} \in \{0,1\}$ | Binary treatment indicator |
+| $\mathbf{x}_{ij} \in \mathbb{R}^p$ | Vector of $p$ subject-level confounders |
+| $e_{ij} = P(Z_{ij}=1 \mid \mathbf{x}_{ij})$ | Propensity score |
+
+The spatial structure is encoded by a connected graph $\mathcal{G}=(\mathcal{V},\mathcal{E})$ with $K$ vertices (counties) and adjacency matrix $\mathbf{A}=(a_{ij})$ where $a_{ij}=1$ if counties $i$ and $j$ are neighbors.
+
+**New symbols introduced for the updated model (not in the original manuscript):**
+
+| New Symbol | Meaning |
+|------------|---------|
+| $\mathbf{V} = (V_1,\ldots,V_K)$ | Spatial random effects in the propensity score model (Stage 1), replacing the equicorrelation structure. These follow the same DAGAR model as $\mathbf{W}$ but with their own parameters |
+| $\rho_{\text{ps}} \in [0,1)$ | Spatial correlation parameter for the PS model DAGAR prior on $\mathbf{V}$ |
+| $\tau_v > 0$ | Spatial precision parameter for the PS model DAGAR prior on $\mathbf{V}$ |
+| $\mu(\cdot): \mathbb{R}^{p+1} \to \mathbb{R}$ | Prognostic function in the BCF outcome model, replaces part of $b_2(\cdot)$ |
+| $\tau(\cdot): \mathbb{R}^{p} \to \mathbb{R}$ | Treatment effect function in the BCF outcome model, replaces part of $b_2(\cdot)$ |
+| $H_\mu$ | Number of SBART trees for the prognostic forest (for $\mu$) |
+| $H_\tau$ | Number of SBART trees for the treatment effect forest (for $\tau$) |
+
+**Summary of model changes from the manuscript:**
+
+- **Stage 1 (PS model):** The equicorrelation parameter $\rho_0$ and cluster effects $A_i^*$ are replaced by DAGAR spatial effects $V_i$ with parameters $(\rho_{\text{ps}}, \tau_v)$.
+- **Stage 2 (Outcome model):** The single nonparametric function $b_2(Z_{ij}, \mathbf{x}_{ij}, \hat{e}_{ij})$ is decomposed into a prognostic function $\mu(\mathbf{x}_{ij}, \hat{e}_{ij})$ and a treatment effect function $\tau(\mathbf{x}_{ij})$, following the Bayesian Causal Forest (BCF) formulation of Hahn et al. (2020). The DAGAR prior on $\mathbf{W}$ is unchanged.
+
+
+# Required Libraries
+
+```{r libraries}
+library(SoftBart)
+library(truncnorm)
+library(MASS)
+```
+
+- `SoftBart`: Provides the Soft Bayesian Additive Regression Trees (SBART) implementation. This is the package that fits the nonparametric functions $b_1(\cdot)$, $\mu(\cdot)$, and $\tau(\cdot)$ using the SBART prior $p_{\text{SB}}$ described in Section 2.3 of the manuscript. Each SBART model is an ensemble of $H$ soft decision trees: $b(\mathbf{u}) = \sum_{h=1}^H g(\mathbf{u}; \mathcal{T}_h, \mathcal{M}_h)$.
+- `truncnorm`: Provides `rtruncnorm()` for sampling from truncated Normal distributions. Used in:
+    - Stage 1 for the Albert--Chib data augmentation of latent probit variables $Z_{ij}^*$.
+    - Stage 2 for the Tanner--Wong data augmentation of censored log-survival times $\log \tilde{y}_{ij}$.
+- `MASS`: Provides `mvrnorm()` for sampling from multivariate Normal distributions. Used to sample the DAGAR random effects $\mathbf{V}$ and $\mathbf{W}$ from their full conditional posteriors.
+
+
+# Scaling Functions
+
+## `scale_to_unit(X)`
+
+SBART requires covariates scaled to $[0,1]$. For each column $k$ of the $N \times p$ covariate matrix $\mathbf{X}_o$, we compute:
+$$
+\tilde{x}_{ij,k} = \frac{x_{ij,k} - \min_k}{\max_k - \min_k}, \quad \text{where } \min_k = \min_{(i,j)} x_{ij,k}, \quad \max_k = \max_{(i,j)} x_{ij,k}.
+$$
+
+```{r scale_to_unit}
+scale_to_unit <- function(X) {
+  X <- as.matrix(X)
+```
+Convert input to a matrix so that the function works with both data frames and matrices.
+
+```{r}
+  mins <- apply(X, 2, min)
+  maxs <- apply(X, 2, max)
+  ranges <- maxs - mins
+```
+Compute $\min_k$ and $\max_k$ for each column $k=1,\ldots,p$. The vector `ranges` stores $\max_k - \min_k$.
+
+```{r}
+  ranges[ranges == 0] <- 1
+```
+If a column is constant ($\max_k = \min_k$), the range is zero. Setting it to 1 avoids division by zero; the column will map to all zeros.
+
+```{r}
+  X_scaled <- sweep(sweep(X, 2, mins), 2, ranges, "/")
+  list(X_scaled = X_scaled, mins = mins, ranges = ranges)
+}
+```
+First `sweep(X, 2, mins)` subtracts $\min_k$ from each column: $x_{ij,k} - \min_k$. Then dividing by `ranges` yields $\tilde{x}_{ij,k} \in [0,1]$. Returns the scaled matrix and the parameters $(\min_k, \text{range}_k)$ needed to apply the same transformation to new data.
+
+## `scale_new(x, params)`
+
+Applies the saved scaling parameters to new covariate vectors (e.g., when computing $\text{CERM}_{ij}$ for a specific subject):
+$$
+\tilde{x}_{\text{new},k} = \frac{x_{\text{new},k} - \min_k}{\text{range}_k}
+$$
+
+```{r scale_new}
+scale_new <- function(x, params) {
+  x <- as.matrix(x)
+  if (ncol(x) != length(params$mins)) {
+    stop("Dimension mismatch: x has ", ncol(x), " columns but params has ",
+         length(params$mins))
+  }
+  sweep(sweep(x, 2, params$mins), 2, params$ranges, "/")
+}
+```
+Validates that the new data has the same number of columns, then applies the identical linear transformation using saved $\min_k$ and $\text{range}_k$.
+
+
+# DAGAR Precision Matrix Construction
+
+This section constructs the precision matrix $Q_\pi(\rho)$ of the DAGAR model from Datta et al. (2019), as described in the manuscript around Equations (7)--(8). The DAGAR model specifies a proper multivariate Gaussian distribution:
+$$
+\mathbf{W} \mid (\mathbf{Z}, \mathbf{X}_o) \sim N(\mathbf{0},\; \tau_w^{-1} Q_\pi(\rho)^{-1})
+$$
+with positive-definite precision matrix $Q_\pi(\rho) = L_\pi^\top F_\pi L_\pi$.
+
+## `create_dagar_precision(adj_matrix, ordering, rho)`
+
+**Inputs:**
+
+- `adj_matrix`: The $K \times K$ symmetric binary adjacency matrix $\mathbf{A} = (a_{ij})$.
+- `ordering`: A permutation $\pi = (\pi_1, \ldots, \pi_K)$ of $\{1,\ldots,K\}$ specifying the DAGAR ordering. $\pi_j$ is the rank of county $j$.
+- `rho`: The spatial correlation parameter $\rho \in [0,1)$.
+
+### Input validation
+
+```{r dagar_validate}
+create_dagar_precision <- function(adj_matrix, ordering, rho) {
+  K <- nrow(adj_matrix)
+```
+$K$ is the number of counties (vertices in $\mathcal{G}$).
+
+```{r}
+  if (!is.matrix(adj_matrix) || nrow(adj_matrix) != ncol(adj_matrix)) {
+    stop("adj_matrix must be a square matrix")
+  }
+  if (!all(adj_matrix == t(adj_matrix))) {
+    stop("adj_matrix must be symmetric")
+  }
+  if (rho < 0 || rho >= 1) {
+    stop("rho must be in [0, 1)")
+  }
+  if (length(ordering) != K || !setequal(ordering, 1:K)) {
+    stop("ordering must be a permutation of 1:K")
+  }
+```
+Ensures $\mathbf{A}$ is square and symmetric (since $a_{ij}=a_{ji}$), $\rho \in [0,1)$, and $\pi$ is a valid permutation.
+
+### Computing directed neighbors $\mathcal{N}_\pi(i)$
+
+The manuscript defines, for each county $i$:
+$$
+\mathcal{N}_\pi(i) = \{j : i \sim j,\; \pi_j < \pi_i\}
+$$
+That is, the set of neighbors of $i$ that appear *before* $i$ in the ordering $\pi$. Let $n_{\pi(i)} = |\mathcal{N}_\pi(i)|$ be the count of such directed neighbors.
+
+```{r dagar_neighbors}
+  N_pi <- vector("list", K)
+  n_pi <- integer(K)
+```
+`N_pi[[i]]` will store $\mathcal{N}_\pi(i)$ for county $i$. `n_pi[i]` will store $n_{\pi(i)}$.
+
+```{r}
+  for (i in 1:K) {
+    node <- ordering[i]
+```
+Iterate through positions $i=1,\ldots,K$ in the ordering. `node` is the county at position $i$, i.e., the county whose rank is $i$: $\text{node} = \pi^{-1}(i)$.
+
+```{r}
+    neighbors <- unname(which(adj_matrix[node, ] == 1))
+```
+Find all counties $j$ such that $a_{\text{node},j} = 1$, i.e., all neighbors of `node` in the graph $\mathcal{G}$.
+
+```{r}
+    if (length(neighbors) == 0) {
+      N_pi[[node]] <- integer(0)
+      n_pi[node] <- 0
+    } else {
+      filter_mask <- sapply(neighbors, function(j) which(ordering == j) < i)
+      directed_neighbors <- neighbors[filter_mask]
+      N_pi[[node]] <- directed_neighbors
+      n_pi[node] <- length(directed_neighbors)
+    }
+  }
+```
+For each neighbor $j$ of `node`, check whether $j$'s position in the ordering (i.e., $\pi_j$) satisfies $\pi_j < i = \pi_{\text{node}}$. If so, $j \in \mathcal{N}_\pi(\text{node})$. The county at position 1 in the ordering always has $\mathcal{N}_\pi = \emptyset$ and $n_{\pi} = 0$.
+
+### Constructing the $B_\pi$ matrix
+
+The manuscript defines $B_\pi$ as a matrix with entries:
+$$
+(B_\pi)_{ij} = \begin{cases}
+\dfrac{\rho}{1 + (n_{\pi(i)}-1)\rho^2} & \text{if } j \in \mathcal{N}_\pi(i) \\[6pt]
+0 & \text{otherwise}
+\end{cases}
+$$
+
+```{r dagar_B}
+  B <- matrix(0, K, K)
+  for (i in 1:K) {
+    node <- ordering[i]
+    if (n_pi[node] > 0) {
+      b_ij <- rho / (1 + (n_pi[node] - 1) * rho^2)
+      B[node, N_pi[[node]]] <- b_ij
+    }
+  }
+```
+For each county `node` with at least one directed neighbor, compute $b_{ij} = \rho / \{1 + (n_{\pi(\text{node})}-1)\rho^2\}$ and assign it to all entries $B[\text{node}, j]$ where $j \in \mathcal{N}_\pi(\text{node})$.
+
+### Constructing the $F_\pi$ matrix
+
+The manuscript defines the diagonal matrix $F_\pi = \text{diag}(\tau_1, \ldots, \tau_K)$ with:
+$$
+\tau_i = \frac{1 + (n_{\pi(i)}-1)\rho^2}{1-\rho^2}
+$$
+For the county with $\pi_i = 1$ (i.e., $n_{\pi(i)}=0$), this gives $\tau_i = 1/(1-\rho^2)$.
+
+```{r dagar_F}
+  tau_i <- (1 + (n_pi - 1) * rho^2) / (1 - rho^2)
+  F_mat <- diag(tau_i)
+```
+Vectorized computation of all $\tau_i$ at once, then placed on the diagonal.
+
+### Computing $L_\pi$ and $Q_\pi(\rho)$
+
+$$
+L_\pi = I_K - B_\pi, \qquad Q_\pi(\rho) = L_\pi^\top F_\pi L_\pi
+$$
+
+```{r dagar_Q}
+  L <- diag(K) - B
+  Q <- t(L) %*% F_mat %*% L
+
+  list(Q = Q, B = B, F_mat = F_mat, L = L, N_pi = N_pi, n_pi = n_pi,
+       ordering = ordering)
+}
+```
+This yields the positive-definite precision matrix $Q_\pi(\rho)$ from Equation (8) of the manuscript. The function returns all components for use in MCMC updates.
+
+
+# Stage 1: Propensity Score Model with DAGAR
+
+## Model Specification
+
+The manuscript specifies the propensity score model in Equation (5):
+$$
+e_{ij} = P(Z_{ij}=1 \mid \mathbf{x}_{ij}) = \Phi(b_1(\mathbf{x}_{ij}))
+$$
+where $\Phi(\cdot)$ is the standard Normal CDF and $b_1(\cdot): \mathbb{R}^p \to \mathbb{R}$ has an SBART prior $p_{1\text{SB}}$.
+
+**Original manuscript model (equicorrelation):** The joint treatment vector $\mathbf{Z}_i$ within cluster $i$ follows a multivariate Probit with equicorrelation $\rho_0$, implemented via latent variables $Z_{ij}^* = b_1(\mathbf{x}_{ij}) + \rho_0 A_i^* + \varepsilon_{ij}$ with $A_i^* \sim N(0,1)$ and $\varepsilon_{ij} \sim N(0, 1-\rho_0^2)$.
+
+**Updated model (DAGAR spatial prior):** We replace the equicorrelation structure with DAGAR spatial random effects:
+$$
+Z_{ij}^* = b_1(\mathbf{x}_{ij}) + V_i + \varepsilon_{ij}, \qquad \varepsilon_{ij} \sim N(0,1)
+$$
+where $\mathbf{V} = (V_1,\ldots,V_K)$ follows the DAGAR model:
+$$
+\mathbf{V} \sim N(\mathbf{0},\; \tau_v^{-1} Q_\pi(\rho_{\text{ps}})^{-1})
+$$
+with spatial correlation $\rho_{\text{ps}} \in [0,1)$ and spatial precision $\tau_v > 0$. The Albert--Chib data augmentation gives:
+$$
+Z_{ij}^* \mid b_1, V_i \sim \begin{cases} N(b_1(\mathbf{x}_{ij}) + V_i, 1) \cdot \mathds{1}(0, \infty) & \text{if } z_{ij}=1 \\ N(b_1(\mathbf{x}_{ij}) + V_i, 1) \cdot \mathds{1}(-\infty, 0) & \text{if } z_{ij}=0 \end{cases}
+$$
+The marginal propensity score is $\hat{e}_{ij} = E[\Phi(b_1(\mathbf{x}_{ij})) \mid \mathcal{D}_1]$, estimated as the posterior mean over MCMC samples.
+
+**Priors:**
+
+- $b_1(\cdot) \sim p_{1\text{SB}}$ (SBART prior with $H$ trees)
+- $\mathbf{V} \sim N(\mathbf{0}, \tau_v^{-1} Q_\pi(\rho_{\text{ps}})^{-1})$
+- $\tau_v \sim \text{Gamma}(a_{\tau_v}, b_{\tau_v})$
+- $\rho_{\text{ps}} \sim \text{Beta}(a_{\rho_{\text{ps}}}, b_{\rho_{\text{ps}}})$
+
+
+## `fit_ps_dagar()` -- Line-by-Line
+
+### Data dimensions and clustering
+
+```{r ps_dims}
+fit_ps_dagar <- function(X, Z, cluster_id, adj_matrix, ordering = NULL,
+                          n_mcmc = 2000, burn_in = 500, thin = 5,
+                          num_tree = 50,
+                          rho_ps_init = 0.3, rho_ps_prop_sd = 0.05,
+                          a_tau_ps = 1, b_tau_ps = 1,
+                          a_rho_ps = 2, b_rho_ps = 2,
+                          verbose = TRUE) {
+```
+**Arguments map to manuscript notation:**
+
+- `X` $\to \mathbf{X}_o = \{\mathbf{x}_{ij}\}$: the $N \times p$ matrix of observed confounders.
+- `Z` $\to \{z_{ij}\}$: the vector of $N$ binary treatment indicators.
+- `cluster_id` $\to$ the mapping $(i,j) \mapsto i$: which county each subject belongs to.
+- `adj_matrix` $\to \mathbf{A}$: the $K \times K$ adjacency matrix.
+- `ordering` $\to \pi$: the DAGAR labeling.
+- `n_mcmc` $\to M$: total MCMC iterations.
+- `num_tree` $\to H$: number of SBART trees for $b_1$.
+- `a_tau_ps, b_tau_ps` $\to (a_{\tau_v}, b_{\tau_v})$: hyperparameters of $\tau_v \sim \text{Gamma}(a_{\tau_v}, b_{\tau_v})$.
+- `a_rho_ps, b_rho_ps` $\to (a_{\rho_{\text{ps}}}, b_{\rho_{\text{ps}}})$: hyperparameters of $\rho_{\text{ps}} \sim \text{Beta}(a_{\rho_{\text{ps}}}, b_{\rho_{\text{ps}}})$.
+
+```{r ps_setup}
+  n <- length(Z)
+  unique_clusters <- sort(unique(cluster_id))
+  K <- length(unique_clusters)
+  cluster_indices <- split(1:n, cluster_id)
+  n_i_vec <- sapply(cluster_indices, length)
+```
+
+- `n` $= N = \sum_{i=1}^K n_i$: total sample size.
+- `K`: number of clusters with observed data.
+- `cluster_indices`: a list where `cluster_indices[[i]]` stores the set of row indices $\{(i,j): j=1,\ldots,n_i\}$ belonging to cluster $i$.
+- `n_i_vec`: vector $(n_1, n_2, \ldots, n_K)$ of cluster sizes.
+
+```{r}
+  if (is.null(ordering)) {
+    ordering <- 1:K
+  }
+```
+Default ordering $\pi = (1, 2, \ldots, K)$: the identity permutation.
+
+### Covariate standardization
+
+```{r ps_scale}
+  X_scaled <- scale(X)
+  X_scaled[is.nan(X_scaled)] <- 0
+  X_scaled <- pmax(pmin(X_scaled, 10), -10)
+```
+Standardize each column of $\mathbf{X}_o$ to have mean 0 and variance 1. Replace `NaN` values (from constant columns) with 0. Clip extreme values to $[-10, 10]$ for numerical stability. This is the standard preprocessing for the probit SBART model.
+
+### SBART forest initialization for $b_1$
+
+```{r ps_forest_init}
+  y_init <- qnorm(pmax(0.01, pmin(0.99, mean(Z) + 0.1 * (Z - mean(Z)))))
+```
+Create initial "pseudo-responses" for the SBART forest. For the probit model, the latent $Z_{ij}^*$ should satisfy $Z_{ij}^* > 0 \Leftrightarrow Z_{ij} = 1$. We initialize by mapping the treatment indicators through $\Phi^{-1}(\cdot)$, slightly shrunk toward the overall treatment rate $\bar{Z}$.
+
+```{r}
+  hypers <- Hypers(X = X_scaled, Y = y_init, k = 2, num_tree = num_tree,
+                   sigma_hat = 1)
+```
+Initialize SBART hyperparameters. Following the manuscript (Section 2.3), the prior on leaf parameters is $\mu_{h\ell} \sim N(0, \sigma_\mu^2)$ with $\sigma_\mu = 3/(k\sqrt{H})$. Here `k = 2` and `num_tree` $= H$. Setting `sigma_hat = 1` because in the probit model $\text{Var}(\varepsilon_{ij}) = 1$ (fixed).
+
+```{r}
+  opts <- Opts(update_sigma = FALSE, cache_trees = TRUE)
+```
+`update_sigma = FALSE`: the error variance is fixed at 1 for the probit model (this is the identification constraint in probit regression; $\sigma^2$ is not a free parameter). `cache_trees = TRUE`: store tree states at each iteration for later prediction via `predict_iteration()`.
+
+```{r}
+  forest <- MakeForest(hypers, opts, warn = FALSE)
+  b1_current <- as.numeric(forest$do_predict(X_scaled))
+```
+Construct the SBART forest object and obtain the initial predictions $b_1^{(0)}(\mathbf{x}_{ij})$ for all $N$ subjects.
+
+### Initialize latent probit variables $Z_{ij}^*$
+
+From Albert and Chib (1993), $Z_{ij}^*$ is a latent Gaussian variable:
+
+```{r ps_latent_init}
+  Z_star <- numeric(n)
+  for (j in 1:n) {
+    if (Z[j] == 1) {
+      Z_star[j] <- rtruncnorm(1, a = 0, b = Inf, mean = b1_current[j], sd = 1)
+    } else {
+      Z_star[j] <- rtruncnorm(1, a = -Inf, b = 0, mean = b1_current[j], sd = 1)
+    }
+  }
+```
+For each subject $(i,j)$:
+
+- If $z_{ij}=1$: sample $Z_{ij}^* \sim N(b_1^{(0)}(\mathbf{x}_{ij}),\, 1) \cdot \mathds{1}(0, \infty)$ (truncated below at 0).
+- If $z_{ij}=0$: sample $Z_{ij}^* \sim N(b_1^{(0)}(\mathbf{x}_{ij}),\, 1) \cdot \mathds{1}(-\infty, 0)$ (truncated above at 0).
+
+This ensures $Z_{ij}^* > 0 \Leftrightarrow Z_{ij} = 1$ at initialization.
+
+### Initialize DAGAR spatial effects $\mathbf{V}$
+
+```{r ps_dagar_init}
+  V <- rep(0, K)
+  rho_ps <- rho_ps_init
+  tau_v <- 1
+  dagar_ps <- create_dagar_precision(adj_matrix, ordering, rho_ps)
+  Q_ps <- dagar_ps$Q
+```
+
+- $\mathbf{V}^{(0)} = \mathbf{0}$: initialize all spatial random effects to zero.
+- $\rho_{\text{ps}}^{(0)}$: initial value for the PS spatial correlation parameter.
+- $\tau_v^{(0)} = 1$: initial spatial precision.
+- `Q_ps` $= Q_\pi(\rho_{\text{ps}}^{(0)})$: the DAGAR precision matrix at the initial $\rho_{\text{ps}}$.
+
+### Storage allocation
+
+```{r ps_storage}
+  n_save <- floor((n_mcmc - burn_in) / thin)
+  ps_samples <- matrix(0, nrow = n_save, ncol = n)
+  V_samples <- matrix(0, nrow = n_save, ncol = K)
+  rho_ps_samples <- numeric(n_save)
+  tau_v_samples <- numeric(n_save)
+  iter_indices_ps <- integer(n_save)
+  sample_idx <- 1
+```
+After discarding `burn_in` iterations and keeping every `thin`-th sample, we store `n_save` posterior samples. The matrices store:
+
+- `ps_samples`: $\hat{e}_{ij}^{(m)} = \Phi(b_1^{(m)}(\mathbf{x}_{ij}))$ for all $N$ subjects.
+- `V_samples`: $\mathbf{V}^{(m)}$ (the $K$ spatial random effects).
+- `rho_ps_samples`: $\rho_{\text{ps}}^{(m)}$.
+- `tau_v_samples`: $\tau_v^{(m)}$.
+- `iter_indices_ps`: the MCMC iteration index $m$ for each stored sample (used by `predict_iteration()`).
+
+### MCMC Loop
+
+```{r ps_mcmc_start}
+  for (iter in 1:n_mcmc) {
+```
+Begin the MCMC sampler. Each iteration $m = 1, \ldots, M$ updates all parameters from their full conditional posteriors.
+
+#### Step 1: Update $Z_{ij}^*$ (latent probit variables)
+
+$$
+Z_{ij}^{*(m)} \sim \begin{cases}
+N(b_1^{(m-1)}(\mathbf{x}_{ij}) + V_i^{(m-1)},\; 1) \cdot \mathds{1}(0,\infty) & \text{if } z_{ij}=1 \\
+N(b_1^{(m-1)}(\mathbf{x}_{ij}) + V_i^{(m-1)},\; 1) \cdot \mathds{1}(-\infty, 0) & \text{if } z_{ij}=0
+\end{cases}
+$$
+
+```{r ps_step1}
+    V_expanded <- V[cluster_id]
+```
+Expand the $K$-vector $\mathbf{V}$ to an $N$-vector by mapping each subject $(i,j)$ to $V_i$: `V_expanded[j]` $= V_{i(j)}$ where $i(j)$ is the cluster of the $j$-th observation.
+
+```{r}
+    mean_vec <- b1_current + V_expanded
+```
+Compute the conditional mean $b_1^{(m-1)}(\mathbf{x}_{ij}) + V_i^{(m-1)}$ for each subject.
+
+```{r}
+    for (j in 1:n) {
+      if (Z[j] == 1) {
+        Z_star[j] <- rtruncnorm(1, a = 0, b = Inf,
+                                 mean = mean_vec[j], sd = 1)
+      } else {
+        Z_star[j] <- rtruncnorm(1, a = -Inf, b = 0,
+                                 mean = mean_vec[j], sd = 1)
+      }
+    }
+```
+Sample each $Z_{ij}^{*(m)}$ from the truncated Normal. The truncation direction depends on the observed treatment $z_{ij}$. The standard deviation is 1 (fixed for probit identification).
+
+
+#### Step 2: Update $\mathbf{V}$ (DAGAR spatial random effects)
+
+**Derivation of the full conditional posterior of $\mathbf{V}$:**
+
+The prior on $\mathbf{V}$ is $\mathbf{V} \sim N(\mathbf{0}, \tau_v^{-1} Q_\pi(\rho_{\text{ps}})^{-1})$, which has log-density:
+$$
+\log p(\mathbf{V} \mid \tau_v, \rho_{\text{ps}}) = -\tfrac{1}{2} \tau_v \mathbf{V}^\top Q_\pi(\rho_{\text{ps}}) \mathbf{V} + \text{const}
+$$
+
+The likelihood contribution, given $Z_{ij}^{*(m)}$ and $b_1^{(m-1)}$, treats the residuals $Z_{ij}^{*(m)} - b_1^{(m-1)}(\mathbf{x}_{ij})$ as Gaussian observations of $V_i$ with variance 1:
+$$
+\log p(\{Z_{ij}^*\} \mid b_1, \mathbf{V}) = -\tfrac{1}{2} \sum_{i=1}^K \sum_{j=1}^{n_i} (Z_{ij}^{*(m)} - b_1^{(m-1)}(\mathbf{x}_{ij}) - V_i)^2 + \text{const}
+$$
+
+Combining these (completing the square in $\mathbf{V}$), the full conditional is:
+$$
+\mathbf{V} \mid \text{rest} \sim N(\boldsymbol{\mu}_V,\; \Sigma_V)
+$$
+where:
+$$
+\Sigma_V^{-1} = \text{diag}(n_1, \ldots, n_K) + \tau_v Q_\pi(\rho_{\text{ps}}), \qquad \boldsymbol{\mu}_V = \Sigma_V \cdot \mathbf{b}_V
+$$
+and the $i$-th element of $\mathbf{b}_V$ is:
+$$
+b_{V,i} = \sum_{j=1}^{n_i} \bigl(Z_{ij}^{*(m)} - b_1^{(m-1)}(\mathbf{x}_{ij})\bigr)
+$$
+
+```{r ps_step2}
+    b_vec_v <- numeric(K)
+    for (i in seq_along(unique_clusters)) {
+      clust_id <- unique_clusters[i]
+      idx_i <- cluster_indices[[as.character(clust_id)]]
+      b_vec_v[i] <- sum(Z_star[idx_i] - b1_current[idx_i])
+    }
+```
+Compute $b_{V,i} = \sum_{j=1}^{n_i}(Z_{ij}^{*(m)} - b_1^{(m-1)}(\mathbf{x}_{ij}))$ for each cluster $i$.
+
+```{r}
+    Prec_V <- diag(n_i_vec) + tau_v * Q_ps
+```
+Posterior precision: $\Sigma_V^{-1} = \text{diag}(n_1,\ldots,n_K) + \tau_v^{(m-1)} Q_\pi(\rho_{\text{ps}}^{(m-1)})$. The $\text{diag}(n_i)$ term comes from the likelihood (each of the $n_i$ observations in cluster $i$ contributes variance 1).
+
+```{r}
+    Cov_V <- solve(Prec_V)
+    mu_V <- Cov_V %*% b_vec_v
+    V <- as.numeric(mvrnorm(1, mu = mu_V, Sigma = Cov_V))
+```
+Invert to get $\Sigma_V$, compute the posterior mean $\boldsymbol{\mu}_V = \Sigma_V \mathbf{b}_V$, and draw $\mathbf{V}^{(m)} \sim N(\boldsymbol{\mu}_V, \Sigma_V)$.
+
+
+#### Step 3: Update $\tau_v$ (spatial precision for PS model)
+
+**Full conditional:** Since the prior is $\tau_v \sim \text{Gamma}(a_{\tau_v}, b_{\tau_v})$ and the DAGAR density of $\mathbf{V}$ contributes $\tau_v^{K/2} \exp(-\frac{\tau_v}{2} \mathbf{V}^\top Q_\pi \mathbf{V})$, the full conditional is conjugate:
+$$
+\tau_v^{(m)} \sim \text{Gamma}\!\left(a_{\tau_v} + \frac{K}{2},\; b_{\tau_v} + \frac{1}{2} \mathbf{V}^{(m)\top} Q_\pi(\rho_{\text{ps}}^{(m-1)}) \mathbf{V}^{(m)}\right)
+$$
+
+```{r ps_step3}
+    shape_tau_v <- a_tau_ps + K / 2
+    rate_tau_v <- b_tau_ps + 0.5 * as.numeric(t(V) %*% Q_ps %*% V)
+    tau_v <- rgamma(1, shape = shape_tau_v, rate = rate_tau_v)
+```
+Shape parameter: $a_{\tau_v} + K/2$. Rate parameter: $b_{\tau_v} + \frac{1}{2}\mathbf{V}^{(m)\top} Q_\pi \mathbf{V}^{(m)}$. The quadratic form $\mathbf{V}^\top Q_\pi \mathbf{V}$ measures the "roughness" of $\mathbf{V}$ relative to the spatial structure.
+
+
+#### Step 4: Update $\rho_{\text{ps}}$ via Metropolis--Hastings
+
+The parameter $\rho_{\text{ps}}$ does not have a conjugate full conditional because $Q_\pi(\rho)$ depends on $\rho$ in a complex way. We use a random-walk Metropolis--Hastings step.
+
+**Proposal:** $\rho_{\text{ps}}^* = \rho_{\text{ps}}^{(m-1)} + \epsilon$, where $\epsilon \sim N(0, \sigma_{\rho}^2)$ and $\sigma_\rho$ = `rho_ps_prop_sd`. The proposal is rejected if $\rho_{\text{ps}}^* \notin (0,1)$.
+
+**Acceptance probability:**
+$$
+\alpha = \min\!\left(1,\; \frac{p(\mathbf{V}^{(m)} \mid \tau_v^{(m)}, \rho_{\text{ps}}^*) \cdot p(\rho_{\text{ps}}^*)}{p(\mathbf{V}^{(m)} \mid \tau_v^{(m)}, \rho_{\text{ps}}^{(m-1)}) \cdot p(\rho_{\text{ps}}^{(m-1)})}\right)
+$$
+
+where the DAGAR density contributes:
+$$
+p(\mathbf{V} \mid \tau_v, \rho) \propto |Q_\pi(\rho)|^{1/2} \exp\!\left(-\frac{\tau_v}{2} \mathbf{V}^\top Q_\pi(\rho) \mathbf{V}\right)
+$$
+
+and the prior $p(\rho_{\text{ps}}) \propto \rho_{\text{ps}}^{a_{\rho_{\text{ps}}}-1}(1-\rho_{\text{ps}})^{b_{\rho_{\text{ps}}}-1}$ is the Beta density.
+
+```{r ps_step4}
+    rho_ps_prop <- rho_ps + rnorm(1, 0, rho_ps_prop_sd)
+    if (rho_ps_prop > 0 && rho_ps_prop < 1) {
+```
+Draw proposal $\rho_{\text{ps}}^*$. Only proceed if it falls in $(0,1)$; otherwise the proposal is automatically rejected (the prior has support on $(0,1)$).
+
+```{r}
+      dagar_ps_prop <- create_dagar_precision(adj_matrix, ordering, rho_ps_prop)
+      Q_ps_prop <- dagar_ps_prop$Q
+```
+Compute $Q_\pi(\rho_{\text{ps}}^*)$ at the proposed value.
+
+```{r}
+      log_det_prop <- as.numeric(determinant(Q_ps_prop, logarithm = TRUE)$modulus)
+      log_det_curr <- as.numeric(determinant(Q_ps, logarithm = TRUE)$modulus)
+```
+Compute $\log|Q_\pi(\rho_{\text{ps}}^*)|$ and $\log|Q_\pi(\rho_{\text{ps}}^{(m-1)})|$. These are the log-determinants needed for the normalizing constant of the multivariate Normal.
+
+```{r}
+      log_lik_prop <- 0.5 * log_det_prop -
+                      0.5 * tau_v * as.numeric(t(V) %*% Q_ps_prop %*% V)
+      log_lik_curr <- 0.5 * log_det_curr -
+                      0.5 * tau_v * as.numeric(t(V) %*% Q_ps %*% V)
+```
+Log-likelihood terms: $\frac{1}{2}\log|Q_\pi(\rho)| - \frac{\tau_v}{2} \mathbf{V}^\top Q_\pi(\rho) \mathbf{V}$, evaluated at proposed and current $\rho$.
+
+```{r}
+      log_prior_prop <- (a_rho_ps - 1) * log(rho_ps_prop) +
+                        (b_rho_ps - 1) * log(1 - rho_ps_prop)
+      log_prior_curr <- (a_rho_ps - 1) * log(rho_ps) +
+                        (b_rho_ps - 1) * log(1 - rho_ps)
+```
+Log of the Beta prior: $\log p(\rho) = (a_{\rho_{\text{ps}}}-1)\log\rho + (b_{\rho_{\text{ps}}}-1)\log(1-\rho) + \text{const}$.
+
+```{r}
+      log_alpha <- (log_lik_prop + log_prior_prop) -
+                   (log_lik_curr + log_prior_curr)
+
+      if (log(runif(1)) < log_alpha) {
+        rho_ps <- rho_ps_prop
+        Q_ps <- Q_ps_prop
+      }
+    }
+```
+Compute $\log \alpha$ (the log acceptance ratio). Accept if $\log U < \log \alpha$ where $U \sim \text{Uniform}(0,1)$. If accepted, update $\rho_{\text{ps}}^{(m)} = \rho_{\text{ps}}^*$ and $Q_\pi = Q_\pi(\rho_{\text{ps}}^*)$.
+
+#### Step 5: Update $b_1$ via SBART backfitting
+
+Following Chipman et al. (2010) and the manuscript (Section 2.3), the SBART backfitting algorithm updates the tree ensemble $b_1(\cdot) = \sum_{h=1}^H g(\cdot; \mathcal{T}_h, \mathcal{M}_h)$. The partial residual for tree $h$ is:
+$$
+R_{ij}^{(h)} = Z_{ij}^{*(m)} - V_i^{(m)} - \sum_{\ell \neq h} g(\mathbf{x}_{ij}; \mathcal{T}_\ell^{(m-1)}, \mathcal{M}_\ell^{(m-1)})
+$$
+The `do_gibbs` function in SoftBart performs one complete sweep through all $H$ trees internally.
+
+```{r ps_step5}
+    y_for_sbart <- Z_star - V[cluster_id]
+```
+Compute $Z_{ij}^{*(m)} - V_{i}^{(m)}$ for each subject. After subtracting the spatial effect, the residual $Z_{ij}^{*(m)} - V_i^{(m)} = b_1(\mathbf{x}_{ij}) + \varepsilon_{ij}$, which is the signal the SBART forest needs to fit.
+
+```{r}
+    forest$do_gibbs(X_scaled, y_for_sbart, X_scaled, 1)
+    b1_current <- as.numeric(forest$do_predict(X_scaled))
+```
+`do_gibbs(X_train, Y_train, X_test, 1)` performs one full Gibbs sweep over all $H$ trees: for each tree $h=1,\ldots,H$, it computes the partial residual (subtracting all other trees), then updates $(\mathcal{T}_h^{(m)}, \mathcal{M}_h^{(m)})$ via the Bayesian backfitting algorithm. After the sweep, `do_predict()` returns the updated $b_1^{(m)}(\mathbf{x}_{ij}) = \sum_{h=1}^H g(\mathbf{x}_{ij}; \mathcal{T}_h^{(m)}, \mathcal{M}_h^{(m)})$.
+
+#### Storing posterior samples
+
+```{r ps_store}
+    if (iter > burn_in && ((iter - burn_in) %% thin == 0)) {
+      ps_samples[sample_idx, ] <- pnorm(b1_current)
+```
+After burn-in and at thinning intervals, store $\hat{e}_{ij}^{(m)} = \Phi(b_1^{(m)}(\mathbf{x}_{ij}))$, the propensity score estimate at iteration $m$. This follows Equation (5): $e_{ij} = \Phi(b_1(\mathbf{x}_{ij}))$.
+
+```{r}
+      V_samples[sample_idx, ] <- V
+      rho_ps_samples[sample_idx] <- rho_ps
+      tau_v_samples[sample_idx] <- tau_v
+      iter_indices_ps[sample_idx] <- iter
+      sample_idx <- sample_idx + 1
+    }
+  }
+```
+Store $\mathbf{V}^{(m)}$, $\rho_{\text{ps}}^{(m)}$, $\tau_v^{(m)}$, and the iteration index.
+
+### Posterior PS estimate
+
+```{r ps_ehat}
+  e_hat <- colMeans(ps_samples)
+```
+The posterior estimate of the propensity score is:
+$$
+\hat{e}_{ij} = E[\Phi(b_1(\mathbf{x}_{ij})) \mid \mathcal{D}_1] \approx \frac{1}{M_{\text{save}}} \sum_{m=1}^{M_{\text{save}}} \Phi(b_1^{(m)}(\mathbf{x}_{ij}))
+$$
+This is passed to Stage 2 as a covariate in the outcome model.
+
+
+# Stage 2: BCF Outcome Model with DAGAR
+
+## Model Specification
+
+The manuscript specifies in Equation (6):
+$$
+\log T_{ij} \overset{\text{indep}}{\sim} N(b_2(Z_{ij}, \mathbf{x}_{ij}, \hat{e}_{ij}) + W_i,\; \sigma^2)
+$$
+
+**Updated model (BCF formulation):** We decompose $b_2$ into two components following Hahn et al. (2020):
+$$
+\log T_{ij} \overset{\text{indep}}{\sim} N\!\big(\mu(\mathbf{x}_{ij}, \hat{e}_{ij}) + \tau(\mathbf{x}_{ij}) \cdot Z_{ij} + W_i,\; \sigma^2\big)
+$$
+where:
+
+- $\mu(\cdot): \mathbb{R}^{p+1} \to \mathbb{R}$ is the **prognostic function** with SBART prior $p_{\mu,\text{SB}}$, using $H_\mu$ trees. It captures the baseline (non-treatment) relationship between covariates, propensity score, and survival.
+- $\tau(\cdot): \mathbb{R}^{p} \to \mathbb{R}$ is the **treatment effect function** with SBART prior $p_{\tau,\text{SB}}$, using $H_\tau$ trees (typically $H_\tau < H_\mu$ with stronger regularization). It captures heterogeneous treatment effects across covariate space.
+- $\mathbf{W} = (W_1, \ldots, W_K) \sim N(\mathbf{0}, \tau_w^{-1} Q_\pi(\rho)^{-1})$: DAGAR spatial random effects (unchanged from the manuscript Equation (7)).
+
+**Priors (extending the manuscript Equation (9)):**
+$$
+p(\Omega_2) \propto p(\sigma^2) \times p_{\mu,\text{SB}}(\mu) \times p_{\tau,\text{SB}}(\tau) \times p(\rho) \times p(\tau_w)
+$$
+with $p(\sigma^2) = \text{Inverse-Gamma}(a_\sigma, b_\sigma)$, $p(\tau_w) = \text{Gamma}(a_\tau, b_\tau)$, $p(\rho) = \text{Beta}(a_\rho, b_\rho)$.
+
+## `fit_outcome_bcf_dagar()` -- Line-by-Line
+
+### Setup and covariate preparation
+
+```{r out_setup}
+fit_outcome_bcf_dagar <- function(time, status, X, Z, e_hat, cluster_id,
+                                   adj_matrix, ordering = NULL,
+                                   n_mcmc = 2000, burn_in = 500, thin = 5,
+                                   num_tree_mu = 50, num_tree_tau = 25,
+                                   k_mu = 2, k_tau = 3, ...) {
+```
+**Arguments map to manuscript notation:**
+
+- `time` $\to \{y_{ij}\}$: observed survival times $Y_{ij} = T_{ij} \wedge C_{ij}$.
+- `status` $\to \{\delta_{ij}\}$: censoring indicators.
+- `e_hat` $\to \{\hat{e}_{ij}\}$: estimated propensity scores from Stage 1.
+- `num_tree_mu` $\to H_\mu$: trees for the prognostic SBART forest.
+- `num_tree_tau` $\to H_\tau$: trees for the treatment effect SBART forest.
+- `k_mu`, `k_tau`: regularization parameters $k$ for the respective SBART priors. Larger $k$ means stronger regularization (smaller leaf variance $\sigma_\mu^2 = 9/(k^2 H)$). Using $k_\tau > k_\mu$ encodes the prior belief that treatment effects are typically smaller than baseline prognostic effects.
+
+```{r out_dims}
+  n <- length(time)
+  unique_clusters <- sort(unique(cluster_id))
+  K <- length(unique_clusters)
+  cluster_map <- setNames(1:K, as.character(unique_clusters))
+  cluster_idx <- cluster_map[as.character(cluster_id)]
+  cluster_indices <- split(1:n, cluster_idx)
+  n_i_vec <- sapply(cluster_indices, length)
+```
+Same as Stage 1: $N$, $K$, $(n_1,\ldots,n_K)$. The `cluster_map` maps original county IDs to internal indices $1,\ldots,K$.
+
+```{r out_logtime}
+  time_adj <- time
+  min_nonzero <- min(time[time > 0])
+  zero_idx <- time <= 0
+  if (any(zero_idx)) {
+    time_adj[zero_idx] <- min_nonzero / 10
+  }
+  y_log <- log(time_adj)
+```
+Compute $\log y_{ij}$ for each subject. Handle edge case of $y_{ij} \leq 0$ by replacing with a small positive value to avoid $\log(0) = -\infty$.
+
+### Two-forest covariate setup
+
+```{r out_covariates}
+  X_mu <- cbind(X, e_hat)
+  scaling_mu <- scale_to_unit(X_mu)
+  X_mu_scaled <- scaling_mu$X_scaled
+```
+**Prognostic forest $\mu$:** Covariates are $(\mathbf{x}_{ij}, \hat{e}_{ij}) \in \mathbb{R}^{p+1}$, including the estimated propensity score. This follows the BCF approach of Hahn et al. (2020), where including $\hat{e}_{ij}$ in the prognostic function (rather than the treatment effect function) helps with confounding adjustment. Scale to $[0,1]$ for SBART.
+
+```{r}
+  scaling_tau <- scale_to_unit(as.matrix(X))
+  X_tau_scaled <- scaling_tau$X_scaled
+```
+**Treatment effect forest $\tau$:** Covariates are $\mathbf{x}_{ij} \in \mathbb{R}^{p}$ only (no propensity score). The treatment effect heterogeneity depends on patient characteristics but not on $\hat{e}_{ij}$ directly.
+
+```{r}
+  treated_idx <- which(Z == 1)
+  control_idx <- which(Z == 0)
+  n_treated <- length(treated_idx)
+  X_tau_treated <- X_tau_scaled[treated_idx, , drop = FALSE]
+```
+Identify the set of treated subjects $\{(i,j): z_{ij}=1\}$. The $\tau$ forest will be trained only on treated subjects (explained below in Step 6).
+
+### Initialize $\mu$ forest
+
+```{r out_mu_init}
+  hypers_mu <- Hypers(X = X_mu_scaled, Y = y_log, k = k_mu,
+                       num_tree = num_tree_mu,
+                       sigma_hat = sd(y_log), normalize_Y = FALSE)
+  opts_mu <- Opts(update_sigma = FALSE, cache_trees = TRUE)
+  forest_mu <- MakeForest(hypers_mu, opts_mu, warn = FALSE)
+  mu_current <- as.numeric(forest_mu$do_predict(X_mu_scaled))
+```
+Create the SBART forest for $\mu(\mathbf{x}_{ij}, \hat{e}_{ij})$ with $H_\mu$ trees. `sigma_hat` $= \text{SD}(\log y_{ij})$ is used to calibrate the leaf variance prior. `update_sigma = FALSE` because $\sigma^2$ is updated separately (Step 7). `normalize_Y = FALSE` because we handle the response scale ourselves. Initial predictions: $\mu^{(0)}(\mathbf{x}_{ij}, \hat{e}_{ij})$.
+
+### Initialize $\tau$ forest
+
+```{r out_tau_init}
+  tau_init_val <- mean(y_log[treated_idx]) - mean(y_log[control_idx])
+  y_tau_init <- rep(tau_init_val, n_treated)
+  hypers_tau <- Hypers(X = X_tau_treated, Y = y_tau_init, k = k_tau,
+                        num_tree = num_tree_tau,
+                        sigma_hat = sd(y_log) / 2, normalize_Y = FALSE)
+  opts_tau <- Opts(update_sigma = FALSE, cache_trees = TRUE)
+  forest_tau <- MakeForest(hypers_tau, opts_tau, warn = FALSE)
+  tau_current <- as.numeric(forest_tau$do_predict(X_tau_scaled))
+```
+Create the SBART forest for $\tau(\mathbf{x}_{ij})$ with $H_\tau$ trees.
+
+- **Initialization:** $\tau^{(0)} = \overline{\log y}_{\text{treated}} - \overline{\log y}_{\text{control}}$, a naive estimate of the average treatment effect on the log scale.
+- **Training data:** Only the treated subjects $(z_{ij}=1)$ are used for training (see Step 6 for why). The forest is initialized on `X_tau_treated`.
+- **Regularization:** `k_tau` $> $ `k_mu` and `sigma_hat` $= \text{SD}(\log y)/2$ encode stronger regularization (smaller leaf values), reflecting the prior that treatment effects are typically smaller in magnitude than baseline prognostic effects.
+- **Prediction:** `do_predict(X_tau_scaled)` generates predictions $\tau^{(0)}(\mathbf{x}_{ij})$ for *all* $N$ subjects (including controls).
+
+### Initialize remaining parameters
+
+```{r out_params_init}
+  sigma2 <- var(y_log)
+  tau_w <- 1
+  rho <- rho_init
+  W <- rep(0, K)
+  dagar <- create_dagar_precision(adj_matrix, ordering, rho)
+  Q <- dagar$Q
+```
+
+- $\sigma^{2(0)} = \text{Var}(\log y_{ij})$: initial error variance estimate.
+- $\tau_w^{(0)} = 1$: initial spatial precision for outcome model.
+- $\rho^{(0)}$: initial spatial correlation.
+- $\mathbf{W}^{(0)} = \mathbf{0}$: initial spatial random effects.
+- $Q = Q_\pi(\rho^{(0)})$: initial DAGAR precision matrix.
+
+### Initialize censored time imputation
+
+Following the manuscript (Supplement, Algorithm 1, step (a)), for censored subjects ($\delta_{ij}=0$), we impute $\log \tilde{y}_{ij}$ from a truncated Normal:
+
+```{r out_censor_init}
+  tilde_y <- y_log
+  mu_full <- mu_current + tau_current * Z + W[cluster_idx]
+  censored_idx <- which(status == 0)
+  for (j in censored_idx) {
+    tilde_y[j] <- rtruncnorm(1, a = y_log[j], b = Inf,
+                              mean = mu_full[j], sd = sqrt(sigma2))
+  }
+```
+Define $\tilde{\mu}_{ij} = \mu^{(0)}(\mathbf{x}_{ij}, \hat{e}_{ij}) + \tau^{(0)}(\mathbf{x}_{ij}) \cdot z_{ij} + W_i^{(0)}$.
+
+- If $\delta_{ij}=0$ (censored): $\log \tilde{y}_{ij}^{(0)} \sim N(\tilde{\mu}_{ij}^{(0)}, \sigma^{2(0)}) \cdot \mathds{1}(\log y_{ij}, \infty)$. The true survival time exceeds the observed censoring time, so we sample from the truncated Normal truncated below at $\log y_{ij}$.
+- If $\delta_{ij}=1$ (observed): $\tilde{y}_{ij} = y_{ij}$ (no imputation needed).
+
+### MCMC Loop
+
+#### Step 1: Impute censored log-times (Data Augmentation)
+
+This is step (a) of Algorithm 1 in the Supplement:
+$$
+\log \tilde{y}_{ij}^{(m)} \sim N(\tilde{\mu}_{ij}^{(m-1)}, \sigma^{2(m-1)}) \cdot \mathds{1}(\log y_{ij}, \infty) \quad \text{if } \delta_{ij}=0
+$$
+where $\tilde{\mu}_{ij}^{(m-1)} = \mu^{(m-1)}(\mathbf{x}_{ij}, \hat{e}_{ij}) + \tau^{(m-1)}(\mathbf{x}_{ij}) \cdot z_{ij} + W_i^{(m-1)}$.
+
+```{r out_step1}
+    mu_full <- mu_current + tau_current * Z + W[cluster_idx]
+    for (j in censored_idx) {
+      tilde_y[j] <- rtruncnorm(1, a = y_log[j], b = Inf,
+                                mean = mu_full[j], sd = sqrt(sigma2))
+    }
+```
+Compute $\tilde{\mu}_{ij}^{(m-1)}$ for all subjects, then for each censored subject, draw $\log \tilde{y}_{ij}^{(m)}$ from the left-truncated Normal. The truncation at $\log y_{ij}$ ensures $\tilde{y}_{ij} \geq y_{ij}$ (the true event time is at least as large as the censoring time).
+
+
+#### Step 2: Update $\mathbf{W}$ (DAGAR random effects)
+
+This is step (b) of Algorithm 1 in the Supplement. The full conditional of $\mathbf{W}$ is derived by combining the augmented likelihood and the DAGAR prior:
+
+$$
+p(\mathbf{W} \mid \cdot) \propto \exp\!\left(-\frac{1}{2}\left[\sum_{i=1}^K \sum_{j=1}^{n_i} \frac{(\log \tilde{y}_{ij}^{(m)} - \mu^{(m-1)}(\mathbf{x}_{ij}, \hat{e}_{ij}) - \tau^{(m-1)}(\mathbf{x}_{ij}) z_{ij} - W_i)^2}{\sigma^{2(m-1)}} + \tau_w^{(m-1)} \mathbf{W}^\top Q_\pi(\rho^{(m-1)}) \mathbf{W}\right]\right)
+$$
+
+Completing the square in $\mathbf{W}$:
+$$
+\mathbf{W} \mid \text{rest} \sim N(\boldsymbol{\mu}_W, \Sigma_W), \quad \Sigma_W^{-1} = \frac{1}{\sigma^2}\text{diag}(n_1,\ldots,n_K) + \tau_w Q_\pi(\rho)
+$$
+and $\boldsymbol{\mu}_W = \Sigma_W \cdot \mathbf{b}_W$ where:
+$$
+b_{W,i} = \frac{1}{\sigma^2}\sum_{j=1}^{n_i}\bigl(\log \tilde{y}_{ij}^{(m)} - \mu^{(m-1)}(\mathbf{x}_{ij}, \hat{e}_{ij}) - \tau^{(m-1)}(\mathbf{x}_{ij}) z_{ij}\bigr)
+$$
+
+```{r out_step2}
+    b_vec <- numeric(K)
+    for (i in 1:K) {
+      idx_i <- cluster_indices[[i]]
+      b_vec[i] <- sum(tilde_y[idx_i] - mu_current[idx_i] -
+                       tau_current[idx_i] * Z[idx_i]) / sigma2
+    }
+```
+Compute $b_{W,i}$ for each cluster. The sum inside is $\sum_{j=1}^{n_i}(\log \tilde{y}_{ij} - \mu(\mathbf{x}_{ij}, \hat{e}_{ij}) - \tau(\mathbf{x}_{ij}) z_{ij})$, divided by $\sigma^2$.
+
+```{r}
+    Lik_prec <- diag(n_i_vec) / sigma2
+    Prec_W <- Lik_prec + tau_w * Q
+    Cov_W <- solve(Prec_W)
+    mu_W <- Cov_W %*% b_vec
+    W <- as.numeric(mvrnorm(1, mu = mu_W, Sigma = Cov_W))
+```
+
+- `Lik_prec` $= \sigma^{-2}\text{diag}(n_1,\ldots,n_K)$: likelihood contribution to the precision.
+- `Prec_W` $= \Sigma_W^{-1}$: total posterior precision.
+- Draw $\mathbf{W}^{(m)} \sim N(\boldsymbol{\mu}_W, \Sigma_W)$.
+
+
+#### Step 3: Update $\tau_w$
+
+Identical to the manuscript Algorithm 1 step (b):
+$$
+\tau_w^{(m)} \sim \text{Gamma}\!\left(a_\tau + \frac{K}{2},\; b_\tau + \frac{1}{2}\mathbf{W}^{(m)\top} Q_\pi(\rho^{(m-1)}) \mathbf{W}^{(m)}\right)
+$$
+
+```{r out_step3}
+    shape_tau <- a_tau + K / 2
+    rate_tau <- b_tau + 0.5 * as.numeric(t(W) %*% Q %*% W)
+    tau_w <- rgamma(1, shape = shape_tau, rate = rate_tau)
+```
+
+
+#### Step 4: Update $\rho$ via Metropolis--Hastings
+
+Identical in structure to the manuscript Algorithm 1 step (b), with acceptance probability:
+$$
+\alpha = \min\!\left(1,\; \frac{(\rho^*)^{a_\rho-1}(1-\rho^*)^{b_\rho-1}}{(\rho^{(m-1)})^{a_\rho-1}(1-\rho^{(m-1)})^{b_\rho-1}} \cdot \frac{|Q_\pi(\rho^*)|^{1/2}\exp\!\bigl(-\frac{\tau_w^{(m)}}{2}\mathbf{W}^{(m)\top} Q_\pi(\rho^*)\mathbf{W}^{(m)}\bigr)}{|Q_\pi(\rho^{(m-1)})|^{1/2}\exp\!\bigl(-\frac{\tau_w^{(m)}}{2}\mathbf{W}^{(m)\top} Q_\pi(\rho^{(m-1)})\mathbf{W}^{(m)}\bigr)}\right)
+$$
+
+```{r out_step4}
+    rho_prop <- rho + rnorm(1, 0, rho_prop_sd)
+    if (rho_prop > 0 && rho_prop < 1) {
+      dagar_prop <- create_dagar_precision(adj_matrix, ordering, rho_prop)
+      Q_prop <- dagar_prop$Q
+
+      log_det_prop <- as.numeric(determinant(Q_prop, logarithm = TRUE)$modulus)
+      log_det_curr <- as.numeric(determinant(Q, logarithm = TRUE)$modulus)
+
+      log_lik_prop <- 0.5 * log_det_prop -
+                      0.5 * tau_w * as.numeric(t(W) %*% Q_prop %*% W)
+      log_lik_curr <- 0.5 * log_det_curr -
+                      0.5 * tau_w * as.numeric(t(W) %*% Q %*% W)
+
+      log_prior_prop <- (a_rho - 1) * log(rho_prop) +
+                        (b_rho - 1) * log(1 - rho_prop)
+      log_prior_curr <- (a_rho - 1) * log(rho) +
+                        (b_rho - 1) * log(1 - rho)
+
+      log_alpha <- (log_lik_prop + log_prior_prop) -
+                   (log_lik_curr + log_prior_curr)
+
+      if (log(runif(1)) < log_alpha) {
+        rho <- rho_prop
+        Q <- Q_prop
+      }
+    }
+```
+Same MH logic as in Stage 1 for $\rho_{\text{ps}}$, but now applied to $\rho$ and $\mathbf{W}$.
+
+
+#### Step 5: Update $\mu$ via SBART backfitting
+
+This replaces step (c) of Algorithm 1 in the Supplement. In the BCF formulation, the prognostic function $\mu$ is updated by treating the partial residual (after removing $\tau \cdot Z$ and $W$) as the response:
+$$
+R_{ij}^{(\mu,m)} = \log \tilde{y}_{ij}^{(m)} - \tau^{(m-1)}(\mathbf{x}_{ij}) \cdot z_{ij} - W_i^{(m)}
+$$
+so that $R_{ij}^{(\mu,m)} = \mu(\mathbf{x}_{ij}, \hat{e}_{ij}) + \varepsilon_{ij}$.
+
+```{r out_step5}
+    R_mu <- tilde_y - tau_current * Z - W[cluster_idx]
+    forest_mu$do_gibbs(X_mu_scaled, R_mu, X_mu_scaled, 1)
+    mu_current <- as.numeric(forest_mu$do_predict(X_mu_scaled))
+```
+
+- Compute partial residual $R_{ij}^{(\mu,m)}$ for all $N$ subjects.
+- `do_gibbs` sweeps through all $H_\mu$ trees of the $\mu$ forest, updating each $(\mathcal{T}_h, \mathcal{M}_h)$ via Bayesian backfitting with the partial residuals as response.
+- Update $\mu^{(m)}(\mathbf{x}_{ij}, \hat{e}_{ij})$ for all subjects.
+
+
+#### Step 6: Update $\tau$ via SBART backfitting (treated only)
+
+The treatment effect function $\tau$ is updated using only the **treated** subjects ($z_{ij}=1$). The partial residual for a treated subject is:
+$$
+R_{ij}^{(\tau,m)} = \log \tilde{y}_{ij}^{(m)} - \mu^{(m)}(\mathbf{x}_{ij}, \hat{e}_{ij}) - W_i^{(m)}
+$$
+
+For treated subjects, the model gives $R_{ij}^{(\tau,m)} = \tau(\mathbf{x}_{ij}) \cdot 1 + \varepsilon_{ij} = \tau(\mathbf{x}_{ij}) + \varepsilon_{ij}$.
+
+For control subjects ($z_{ij}=0$), the residual $R_{ij}^{(\tau,m)} = \tau(\mathbf{x}_{ij}) \cdot 0 + \varepsilon_{ij} = \varepsilon_{ij}$, which contains no information about $\tau$. Therefore, only treated subjects are used for training.
+
+```{r out_step6}
+    R_tau_treated <- tilde_y[treated_idx] - mu_current[treated_idx] -
+                     W[cluster_idx[treated_idx]]
+```
+Compute $R_{ij}^{(\tau,m)}$ only for treated subjects.
+
+```{r}
+    forest_tau$do_gibbs(X_tau_treated, R_tau_treated, X_tau_scaled, 1)
+    tau_current <- as.numeric(forest_tau$do_predict(X_tau_scaled))
+```
+Train the $\tau$ forest on treated subjects (`X_tau_treated`, `R_tau_treated`), but predict for **all** subjects (`X_tau_scaled`). This gives $\tau^{(m)}(\mathbf{x}_{ij})$ for every $(i,j)$, including controls. The SBART's smooth decision rules allow prediction at any covariate value, even outside the training set.
+
+
+#### Step 7: Update $\sigma^2$
+
+This is step (d) of Algorithm 1 in the Supplement. The prior is $\sigma^{-2} \sim \text{Gamma}(a_\sigma, b_\sigma)$ (equivalently $\sigma^2 \sim \text{Inverse-Gamma}(a_\sigma, b_\sigma)$). The full conditional is:
+$$
+\sigma^{-2(m)} \sim \text{Gamma}\!\left(a_\sigma + \frac{N}{2},\; b_\sigma + \frac{1}{2}\sum_{i=1}^K \sum_{j=1}^{n_i} (r_{ij}^{(m)})^2\right)
+$$
+where $r_{ij}^{(m)} = \log \tilde{y}_{ij}^{(m)} - \mu^{(m)}(\mathbf{x}_{ij}, \hat{e}_{ij}) - \tau^{(m)}(\mathbf{x}_{ij}) z_{ij} - W_i^{(m)}$ is the residual.
+
+```{r out_step7}
+    resid_all <- tilde_y - mu_current - tau_current * Z - W[cluster_idx]
+    shape_sigma <- a_sigma + n / 2
+    rate_sigma <- b_sigma + 0.5 * sum(resid_all^2)
+    inv_sigma2 <- rgamma(1, shape = shape_sigma, rate = rate_sigma)
+    sigma2 <- 1 / inv_sigma2
+```
+
+- Compute all residuals $r_{ij}^{(m)}$.
+- Draw $\sigma^{-2(m)} \sim \text{Gamma}(a_\sigma + N/2,\; b_\sigma + \frac{1}{2}\sum r_{ij}^2)$.
+- Invert to get $\sigma^{2(m)}$.
+
+
+# CERM Estimation (BCF Version)
+
+## Mathematical Foundation
+
+The manuscript defines the Causal Effect on Restricted Mean survival time in Equation (3):
+$$
+\text{CERM}_{ij}(t^*, \mathbf{x}_{ij}) = E[\{T_{ij}(1) \wedge t^*\} - \{T_{ij}(0) \wedge t^*\} \mid \mathbf{x}_{ij}, \text{Cluster}=i]
+$$
+
+Under the log-Normal model, as shown in the manuscript below Equation (10):
+$$
+E[\{T_{ij}(z) \wedge t^*\} \mid \mathbf{x}_{ij}, W_i, \hat{e}_{ij}] = \exp\!\left(\mu_{ij}^{(z)} + \frac{\sigma^2}{2}\right) \Phi\!\left(\frac{\log t^* - \mu_{ij}^{(z)} - \sigma^2}{\sigma}\right) + t^* \left[1 - \Phi\!\left(\frac{\log t^* - \mu_{ij}^{(z)}}{\sigma}\right)\right]
+$$
+
+**Under the BCF formulation**, the mean parameter for treatment arm $z$ is:
+
+- Under treatment ($z=1$): $\mu_{ij}^{(1)} = \mu(\mathbf{x}_{ij}, \hat{e}_{ij}) + \tau(\mathbf{x}_{ij}) + W_i$
+- Under control ($z=0$): $\mu_{ij}^{(0)} = \mu(\mathbf{x}_{ij}, \hat{e}_{ij}) + W_i$
+
+Note that $\mu_{ij}^{(1)} - \mu_{ij}^{(0)} = \tau(\mathbf{x}_{ij})$, but because the Restricted Mean function is *nonlinear* in $\mu_{ij}^{(z)}$, the CERM is not simply a function of $\tau(\mathbf{x}_{ij})$ alone.
+
+## `estimate_cerm()` -- Line-by-Line
+
+```{r cerm_setup}
+estimate_cerm <- function(t_star, x, county_id, e_hat, fit,
+                          orig_to_internal = NULL) {
+
+  n_draws <- fit$n_save
+  CERM_draws <- numeric(n_draws)
+```
+`n_draws` = $M_{\text{save}}$: number of stored posterior samples. `CERM_draws` will hold $\text{CERM}_{ij}^{(m)}$ for $m=1,\ldots,M_{\text{save}}$.
+
+```{r}
+  if (!is.null(orig_to_internal)) {
+    county_idx <- orig_to_internal[as.character(county_id)]
+  } else {
+    county_idx <- fit$cluster_map[as.character(county_id)]
+  }
+```
+Map the original county ID to the internal index $i \in \{1,\ldots,K\}$ to look up $W_i^{(m)}$.
+
+```{r}
+  x_mu <- matrix(c(x, e_hat), nrow = 1)
+  x_mu_scaled <- scale_new(x_mu, fit$scaling_mu)
+```
+Construct the input for the $\mu$ forest: $(\mathbf{x}_{ij}, \hat{e}_{ij}) \in \mathbb{R}^{p+1}$, scaled to $[0,1]$ using the saved scaling parameters.
+
+```{r}
+  x_tau <- matrix(x, nrow = 1)
+  x_tau_scaled <- scale_new(x_tau, fit$scaling_tau)
+```
+Construct the input for the $\tau$ forest: $\mathbf{x}_{ij} \in \mathbb{R}^{p}$, scaled to $[0,1]$.
+
+```{r cerm_loop}
+  for (m in 1:n_draws) {
+    iter_m <- fit$iter_indices[m]
+    mu_pred <- fit$forest_mu$predict_iteration(x_mu_scaled, iter = iter_m)
+    tau_pred <- fit$forest_tau$predict_iteration(x_tau_scaled, iter = iter_m)
+```
+For each posterior sample $m$, retrieve the SBART predictions at MCMC iteration `iter_m`:
+
+- $\mu^{(m)}(\mathbf{x}_{ij}, \hat{e}_{ij})$ from the prognostic forest.
+- $\tau^{(m)}(\mathbf{x}_{ij})$ from the treatment effect forest.
+
+```{r}
+    W_m <- fit$w_samples[m, county_idx]
+    sigma2_m <- fit$sigma2_samples[m]
+    sigma_m <- sqrt(sigma2_m)
+```
+Retrieve $W_i^{(m)}$ and $\sigma^{(m)} = \sqrt{\sigma^{2(m)}}$ from the stored posterior samples.
+
+```{r}
+    mu_1 <- mu_pred + tau_pred + W_m   # treated
+    mu_0 <- mu_pred + W_m              # control
+```
+Compute the full linear predictors under the BCF model:
+
+- $\mu_{ij}^{(1,m)} = \mu^{(m)}(\mathbf{x}_{ij}, \hat{e}_{ij}) + \tau^{(m)}(\mathbf{x}_{ij}) + W_i^{(m)}$
+- $\mu_{ij}^{(0,m)} = \mu^{(m)}(\mathbf{x}_{ij}, \hat{e}_{ij}) + W_i^{(m)}$
+
+```{r}
+    log_t_star <- log(t_star)
+    z_1 <- (log_t_star - mu_1) / sigma_m
+    z_0 <- (log_t_star - mu_0) / sigma_m
+```
+Compute the standardized log-restriction time: $z^{(m)} = (\log t^* - \mu_{ij}^{(z,m)}) / \sigma^{(m)}$ for each treatment arm.
+
+```{r}
+    exp_arg_1 <- pmin(mu_1 + sigma2_m / 2, 700)
+    exp_arg_0 <- pmin(mu_0 + sigma2_m / 2, 700)
+```
+Compute $\mu_{ij}^{(z,m)} + \sigma^{2(m)}/2$, capped at 700 to prevent numerical overflow (since $\exp(700) \approx 10^{304}$, near the machine maximum).
+
+```{r}
+    RM_1 <- exp(exp_arg_1) * pnorm(z_1 - sigma_m) +
+            t_star * (1 - pnorm(z_1))
+    RM_0 <- exp(exp_arg_0) * pnorm(z_0 - sigma_m) +
+            t_star * (1 - pnorm(z_0))
+```
+This is the closed-form expression from the manuscript:
+$$
+E[\{T(z) \wedge t^*\}] = \underbrace{\exp\!\left(\mu_{ij}^{(z)} + \frac{\sigma^2}{2}\right) \Phi\!\left(\frac{\log t^* - \mu_{ij}^{(z)} - \sigma^2}{\sigma}\right)}_{\text{contribution from } T < t^*} + \underbrace{t^* \left[1 - \Phi\!\left(\frac{\log t^* - \mu_{ij}^{(z)}}{\sigma}\right)\right]}_{\text{contribution from } T \geq t^*}
+$$
+The first term is the expected survival time contributed by subjects who experience the event before $t^*$. The second term is $t^*$ times the probability of surviving beyond $t^*$ (since their restricted time is capped at $t^*$).
+
+```{r}
+    RM_1 <- pmin(RM_1, t_star)
+    RM_0 <- pmin(RM_0, t_star)
+```
+The restricted mean cannot exceed $t^*$ by definition ($T \wedge t^* \leq t^*$). This cap handles potential numerical edge cases.
+
+```{r}
+    CERM_draws[m] <- RM_1 - RM_0
+  }
+```
+$$
+\text{CERM}_{ij}^{(m)} = E[\{T_{ij}(1) \wedge t^*\}^{(m)}] - E[\{T_{ij}(0) \wedge t^*\}^{(m)}]
+$$
+
+```{r cerm_return}
+  list(
+    mean = mean(CERM_draws),
+    lower = quantile(CERM_draws, 0.025),
+    upper = quantile(CERM_draws, 0.975),
+    draws = CERM_draws
+  )
+}
+```
+The Bayes estimate is the posterior mean:
+$$
+\widehat{\text{CERM}}_{ij}(t^*, \mathbf{x}_{ij}) = \frac{1}{M_{\text{save}}} \sum_{m=1}^{M_{\text{save}}} \text{CERM}_{ij}^{(m)}
+$$
+The 95% credible interval is $[\text{CERM}_{ij}^{(0.025)}, \text{CERM}_{ij}^{(0.975)}]$ from the empirical quantiles.
+
+
+## `estimate_county_acerm()`
+
+The Average CERM for county $i$ is:
+$$
+\text{ACERM}_i(t^*) = \frac{1}{n_i} \sum_{j=1}^{n_i} \text{CERM}_{ij}(t^*, \mathbf{x}_{ij})
+$$
+
+```{r acerm}
+estimate_county_acerm <- function(t_star, X_county, county_id, e_hat_vec, fit,
+                                   orig_to_internal = NULL) {
+
+  X_county <- as.matrix(X_county)
+  n_county <- nrow(X_county)
+  n_draws <- fit$n_save
+
+  CERM_matrix <- matrix(0, nrow = n_draws, ncol = n_county)
+
+  for (j in 1:n_county) {
+    cerm_j <- estimate_cerm(t_star, X_county[j, ], county_id, e_hat_vec[j], fit,
+                             orig_to_internal)
+    CERM_matrix[, j] <- cerm_j$draws
+  }
+```
+For each subject $j=1,\ldots,n_i$ in county $i$, compute the full vector of $M_{\text{save}}$ CERM draws. Store in `CERM_matrix` ($M_{\text{save}} \times n_i$).
+
+```{r}
+  ACERM_draws <- rowMeans(CERM_matrix)
+```
+For each MCMC iteration $m$, average across subjects:
+$$
+\text{ACERM}_i^{(m)} = \frac{1}{n_i}\sum_{j=1}^{n_i} \text{CERM}_{ij}^{(m)}
+$$
+This preserves the posterior correlation structure across subjects within a county.
+
+```{r}
+  list(
+    mean = mean(ACERM_draws),
+    lower = quantile(ACERM_draws, 0.025),
+    upper = quantile(ACERM_draws, 0.975),
+    draws = ACERM_draws
+  )
+}
+```
+Return the posterior mean and 95% credible interval for the county-level average causal effect.
+
+
+# Main Wrapper: `ps_bcf_dagar()`
+
+This function orchestrates the full two-stage analysis. Its key responsibilities beyond calling Stages 1 and 2 are:
+
+1. **Adjacency matrix subsetting:** If not all $K_{\text{adj}}$ counties in $\mathbf{A}$ have observed data, subset $\mathbf{A}$ to the $K \leq K_{\text{adj}}$ counties present in the data, and remap cluster IDs to $\{1,\ldots,K\}$.
+
+2. **Ordering adjustment:** If $\pi$ was specified for the full adjacency matrix, default to $\pi = (1,\ldots,K)$ for the subsetted matrix.
+
+3. **Stage 1 $\to$ Stage 2 handoff:** The estimated propensity scores $\hat{e}_{ij}$ from Stage 1 are passed as a covariate to Stage 2. This is the two-stage approach described in the manuscript (Section 2.2) that avoids the feedback issue of joint Bayesian estimation.
+
+The function returns all fitted objects needed for downstream causal effect estimation via `estimate_cerm()` and `estimate_county_acerm()`.
